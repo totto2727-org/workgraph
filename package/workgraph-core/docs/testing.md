@@ -34,10 +34,10 @@ moon test package/workgraph-opencode-cli/src/test
 ## Repository Gate
 
 ```bash
-vp run mbt:fix
-vp run mbt:check
-vp run mbt:build
-vp run mbt:test
+moon fmt --check
+moon check
+moon build
+moon test
 ```
 
 Agent-cli tests prove node- and run-scoped session acquisition, `Cli.start` versus `Cli.continue_session`, agent-isolated resource keys, sequential multi-agent composition, mutex release after failures and cancellation, and in-process-only continuation use. Codex and OpenCode integration tests use deterministic fake executables to verify argv, environment, JSONL, continuation, failure, and cancellation behavior. Real CLI examples are separate optional manual checks and depend on valid local authentication.
