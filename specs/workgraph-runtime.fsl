@@ -1,0 +1,332 @@
+// Formal specification of the workgraph-core graph compiler, sequential runtime, and ResourceStore.
+// Mirrors package/workgraph-core/src/{graph.mbt,runtime.mbt,resources.mbt,runtime_types.mbt}:
+// - Compilation validates entry existence, router completeness, declared destinations, and reachability.
+// - Sequential execution enforces max_steps, reducer-only state updates, and declared route contracts.
+// - Node-scoped resources are released immediately after their owning node finishes (success or failure).
+// - Run-scoped resources are finalized at the end of invoke (success, failure, or cancellation),
+//   attaching cleanup failures to any primary error via ResourceCleanupFailed.
+
+@requirement("REQ-WG-000", "Workgraph compilation validation, sequential execution, route contracts, and scoped resource cleanup")
+spec WorkgraphRuntime {
+  enum Phase {
+    Building,
+    CompileFailed,
+    Compiled,
+    RunningNode,
+    Routing,
+    Finalizing,
+    Completed,
+    Failed,
+    Cancelled
+  }
+
+  enum NodeId {
+    NodeA, NodeB
+  }
+
+  enum RuntimeErrorKind {
+    NoErr,
+    ErrNodeFailed,
+    ErrNodeTimedOut,
+    ErrReduceFailed,
+    ErrRouteFailed,
+    ErrRouteContractViolated,
+    ErrStepLimitExceeded,
+    ErrExplicitFailure,
+    ErrCleanupFailed
+  }
+
+  state {
+    phase: Phase,
+    entry_valid: Bool,
+    routers_complete: Bool,
+    destinations_valid: Bool,
+    all_reachable: Bool,
+    current_node: NodeId,
+    steps: Int,
+    node_res_open: Bool,
+    run_res_open: Bool,
+    cancelled: Bool,
+    primary_err: RuntimeErrorKind,
+    cleanup_err_attached: Bool
+  }
+
+  init {
+    phase = Building
+    entry_valid = false
+    routers_complete = false
+    destinations_valid = false
+    all_reachable = false
+    current_node = NodeA
+    steps = 0
+    node_res_open = false
+    run_res_open = false
+    cancelled = false
+    primary_err = NoErr
+    cleanup_err_attached = false
+  }
+
+  @requirement("REQ-WG-001", "GraphDefinition::compile succeeds only when entry, routers, declared destinations, and reachability are all valid")
+  action compile_graph(entry_ok: Bool, routers_ok: Bool, dests_ok: Bool, reachable_ok: Bool) {
+    requires phase == Building
+    entry_valid = entry_ok
+    routers_complete = routers_ok
+    destinations_valid = dests_ok
+    all_reachable = reachable_ok
+    if entry_ok and routers_ok and dests_ok and reachable_ok {
+      phase = Compiled
+    }
+
+    else {
+      phase = CompileFailed
+    }
+
+    ensures phase == Compiled or phase == CompileFailed
+  }
+
+  @requirement("REQ-WG-002", "GraphRuntime::invoke starts sequential execution at entry with step 1 and fresh ResourceStore")
+  action start_invoke() {
+    requires phase == Compiled
+    phase = RunningNode
+    current_node = NodeA
+    steps = 1
+    node_res_open = false
+    run_res_open = false
+    cancelled = false
+    primary_err = NoErr
+    cleanup_err_attached = false
+    ensures phase == RunningNode
+    ensures steps == 1
+  }
+
+  @requirement("REQ-WG-003", "A running node may acquire a node-scoped resource owned by the current node")
+  action acquire_node_resource() {
+    requires phase == RunningNode
+    node_res_open = true
+    ensures node_res_open
+  }
+
+  @requirement("REQ-WG-004", "A running node may acquire or reuse a run-scoped resource")
+  action acquire_run_resource() {
+    requires phase == RunningNode
+    run_res_open = true
+    ensures run_res_open
+  }
+
+  @requirement("REQ-WG-005", "Node completion releases node-scoped resources and applies any state patch through the reducer before routing")
+  action node_complete_and_reduce(patch_present: Bool, node_cleanup_fails: Bool, reduce_fails: Bool) {
+    requires phase == RunningNode
+    node_res_open = false
+    if node_cleanup_fails {
+      phase = Finalizing
+      primary_err = ErrCleanupFailed
+      cleanup_err_attached = false
+    }
+
+    else {
+      if patch_present and reduce_fails {
+        phase = Finalizing
+        primary_err = ErrReduceFailed
+        cleanup_err_attached = false
+      }
+
+      else {
+        phase = Routing
+      }
+    }
+
+    ensures not node_res_open
+    ensures phase == Routing or phase == Finalizing
+  }
+
+  @requirement("REQ-WG-006", "Node failure or timeout releases node-scoped resources and attaches any cleanup error")
+  action node_fail(timed_out: Bool, node_cleanup_fails: Bool) {
+    requires phase == RunningNode
+    phase = Finalizing
+    node_res_open = false
+    if timed_out {
+      primary_err = ErrNodeTimedOut
+    }
+
+    else {
+      primary_err = ErrNodeFailed
+    }
+
+    cleanup_err_attached = node_cleanup_fails
+    ensures phase == Finalizing
+    ensures not node_res_open
+  }
+
+  @requirement("REQ-WG-008", "Routing to a declared target advances to the next node while steps < max_steps")
+  action route_to_declared_target() {
+    requires phase == Routing
+    requires steps < 2
+    phase = RunningNode
+    current_node = NodeB
+    steps = steps + 1
+    ensures phase == RunningNode
+    ensures steps <= 2
+  }
+
+  @requirement("REQ-WG-009", "Exceeding max_steps raises StepLimitExceeded and enters finalization")
+  action route_step_limit_exceeded() {
+    requires phase == Routing
+    requires steps >= 2
+    phase = Finalizing
+    primary_err = ErrStepLimitExceeded
+    ensures phase == Finalizing
+    ensures primary_err == ErrStepLimitExceeded
+  }
+
+  @requirement("REQ-WG-010", "Routing to an undeclared target raises RouteContractViolated")
+  action route_undeclared_target() {
+    requires phase == Routing
+    phase = Finalizing
+    primary_err = ErrRouteContractViolated
+    ensures phase == Finalizing
+    ensures primary_err == ErrRouteContractViolated
+  }
+
+  @requirement("REQ-WG-011", "Routing End completes the sequential loop and enters run resource finalization")
+  action route_end() {
+    requires phase == Routing
+    phase = Finalizing
+    primary_err = NoErr
+    ensures phase == Finalizing
+    ensures primary_err == NoErr
+  }
+
+  @requirement("REQ-WG-012", "Explicit route Fail or router error enters finalization with the failure cause")
+  action route_fail(explicit_fail: Bool) {
+    requires phase == Routing
+    phase = Finalizing
+    if explicit_fail {
+      primary_err = ErrExplicitFailure
+    }
+
+    else {
+      primary_err = ErrRouteFailed
+    }
+
+    ensures phase == Finalizing
+    ensures primary_err != NoErr
+  }
+
+  @requirement("REQ-WG-013", "Task cancellation releases active node resources and enters cancellation-protected finalization")
+  action cancel_run() {
+    requires phase == RunningNode or phase == Routing
+    phase = Finalizing
+    node_res_open = false
+    cancelled = true
+    ensures phase == Finalizing
+    ensures not node_res_open
+    ensures cancelled
+  }
+
+  @requirement("REQ-WG-014", "Finalization closes all run-scoped resources and settles as Completed, Failed, or Cancelled")
+  action finalize_run(run_cleanup_fails: Bool) {
+    requires phase == Finalizing
+    run_res_open = false
+    if cancelled {
+      phase = Cancelled
+    }
+
+    else {
+      if primary_err != NoErr {
+        phase = Failed
+        if run_cleanup_fails {
+          cleanup_err_attached = true
+        }
+      }
+
+      else {
+        if run_cleanup_fails {
+          phase = Failed
+          primary_err = ErrCleanupFailed
+        }
+
+        else {
+          phase = Completed
+        }
+      }
+    }
+
+    ensures not run_res_open
+    ensures phase == Completed or phase == Failed or phase == Cancelled
+  }
+
+  @requirement("REQ-WG-015", "Resetting after a finished invocation allows invoking the same CompiledGraph again")
+  action reset_for_next_invoke() {
+    requires phase == Completed or phase == Failed or phase == Cancelled
+    phase = Compiled
+    steps = 0
+    cancelled = false
+    primary_err = NoErr
+    cleanup_err_attached = false
+    ensures phase == Compiled
+  }
+
+  @requirement("REQ-WG-INV-001", "Execution only runs on a graph whose compilation checks all passed")
+  invariant ExecutionRequiresValidCompiledGraph {
+    (phase != Building and phase != CompileFailed) =>(
+    entry_valid and routers_complete and destinations_valid and all_reachable
+    )
+  }
+
+  @requirement("REQ-WG-INV-002", "Node-scoped resources are never left open after a node finishes")
+  invariant NodeResourcesReleasedAfterNode {
+    (phase == Routing or phase == Finalizing or
+    phase == Completed or phase == Failed or phase == Cancelled) => not node_res_open
+  }
+
+  @requirement("REQ-WG-INV-003", "All node-scoped and run-scoped resources are closed upon invocation termination")
+  invariant AllResourcesClosedOnTermination {
+    (phase == Completed or phase == Failed or phase == Cancelled) =>(not node_res_open and not run_res_open)
+  }
+
+  @requirement("REQ-WG-INV-004", "Completed runs have no primary error, no attached cleanup error, and valid step count")
+  invariant CompletedRunIsClean {
+    phase == Completed =>(primary_err == NoErr and not cleanup_err_attached and steps >= 1 and steps <= 2)
+  }
+
+  @requirement("REQ-WG-INV-005", "Failed runs always record a primary error")
+  invariant FailedRunHasError {
+    phase == Failed => primary_err != NoErr
+  }
+
+  @requirement("REQ-WG-INV-006", "Active execution phases always have steps within 1..2 and clean error state until finalization")
+  invariant ActiveStepsAndErrorsConsistent {
+    ((phase == RunningNode or phase == Routing) =>(steps >= 1 and steps <= 2 and primary_err == NoErr and not cleanup_err_attached and not cancelled)) and
+    (phase == Finalizing =>(steps >= 1 and steps <= 2 and(primary_err == NoErr => not cleanup_err_attached)))
+  }
+
+  @requirement("REQ-WG-INV-007", "Executed steps never exceed max_steps")
+  invariant StepsWithinLimit {
+    steps >= 0 and steps <= 2
+  }
+
+  @requirement("REQ-WG-014", "Multi-step successful invocation with resource cleanup is reachable")
+  reachable ReachCompletedMultiStep {
+    phase == Completed and steps == 2
+  }
+
+  @requirement("REQ-WG-009", "StepLimitExceeded failure is reachable")
+  reachable ReachStepLimitExceeded {
+    phase == Failed and primary_err == ErrStepLimitExceeded
+  }
+
+  @requirement("REQ-WG-010", "RouteContractViolated failure is reachable")
+  reachable ReachRouteContractViolated {
+    phase == Failed and primary_err == ErrRouteContractViolated
+  }
+
+  @requirement("REQ-WG-006", "Primary failure with attached cleanup error is reachable")
+  reachable ReachPrimaryWithAttachedCleanup {
+    phase == Failed and primary_err == ErrNodeFailed and cleanup_err_attached
+  }
+
+  @requirement("REQ-WG-013", "Cancelled invocation with all resources closed is reachable")
+  reachable ReachCancelledClean {
+    phase == Cancelled and not node_res_open and not run_res_open
+  }
+}
